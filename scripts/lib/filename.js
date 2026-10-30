@@ -34,10 +34,12 @@ export function parsePdfFilename(name) {
 
     let series = title
     let seriesNo = null
+    let seriesNoText = null // ファイル名のままの回（全角・半角を変えない）
     const sn = title.match(/^(.*)・([0-9０-９]+)$/)
     if (sn) {
         series = sn[1]
         seriesNo = parseInt(sn[2].normalize('NFKC'), 10)
+        seriesNoText = sn[2]
     }
-    return { issueYm, title, series, seriesNo, authors }
+    return { issueYm, title, series, seriesNo, seriesNoText, authors }
 }

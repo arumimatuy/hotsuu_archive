@@ -21,6 +21,7 @@ import { execFileSync } from 'child_process'
 import Papa from 'papaparse'
 import { fileKey, pdfKeyFromUrl } from '../src/lib/pdfPath.js'
 import { parsePdfFilename } from './lib/filename.js'
+import { loadSeriesNames, canonSeries, formalTitle } from './lib/series-names.js'
 import { ROOT, PDF_DIR, META_FILE, loadMeta, refreshMeta, listPdfs } from './lib/meta-store.js'
 import { SHEET_CSV_URL } from '../src/lib/sheet.js'
 
@@ -66,14 +67,14 @@ async function fetchSheetRows() {
 }
 
 // 同じ連載の直近の行・同じ著者の行から、著者名・かな・カテゴリを引き継ぐ
-function buildResolver(rows) {
-    const bySeries = new Map() // 連載名 → { id, pdf, rows }＝直近の回の行（複数著者なら複数行）
+function buildResolver(rows, names) {
+    const bySeries = new Map() // 連載名（連載名の表の別名は表の連載名にそろえる）→ { id, pdf, rows }＝直近の回の行（複数著者なら複数行）
     const byAuthor = new Map() // 著者名 → かな
     for (const r of rows) {
         if (r.author) byAuthor.set(r.author.trim(), (r.author_kana || '').trim())
         const key = pdfKeyFromUrl(r.pdf_url)
         if (!key) continue
-        const series = parsePdfFilename(key).series
+        const series = canonSeries(parsePdfFilename(key).series, names)
         const id = parseInt(r.id, 10) || 0
         const cur = bySeries.get(series)
         if (cur && cur.pdf === key) {
@@ -158,7 +159,8 @@ async function main() {
         return
     }
 
-    const { bySeries, resolveAuthor } = buildResolver(rows)
+    const names = loadSeriesNames() // 連載名の表（data/series-names.json）
+    const { bySeries, resolveAuthor } = buildResolver(rows, names)
     const earlier = earlierEmitted()
     let nextId = Math.max(0, ...rows.map((r) => parseInt(r.id, 10) || 0)) + 1
     const out = []
@@ -167,15 +169,16 @@ async function main() {
     for (const key of missing) {
         const info = parsePdfFilename(key)
         const m = meta.files[key] || {}
-        const prev = bySeries.get(info.series)
+        const prev = bySeries.get(canonSeries(info.series, names))
+        const { title, entry } = formalTitle(info, names) // 表にある連載は「正式名・回」、無ければファイル名のまま
         const inherited = prev?.rows[0]?.category || ''
-        const category = inherited || 'その他'
+        const category = inherited || entry?.category || 'その他' // シートの直近の行を先に・無ければ表の値
         const authors = info.authors.length ? info.authors : ['']
         for (const short of authors) {
             const a = short ? resolveAuthor(short, prev?.rows) : { author: '', kana: '', from: null }
             const row = {
                 id: String(nextId++),
-                title: info.title,
+                title,
                 author: a.author,
                 author_kana: a.kana,
                 category,
@@ -189,11 +192,15 @@ async function main() {
             if (!a.author) flags.push('著者なし')
             else if (!a.kana) flags.push('かなが空（新しい著者）')
             if (a.from === 'family' || a.from === 'series') flags.push(`「${short}」を姓だけで「${a.author}」と判断＝要確認`)
-            if (!prev) flags.push('新しい連載・単発＝カテゴリは「その他」で仮置き')
-            else if (!inherited) flags.push('前回のカテゴリが空＝「その他」で仮置き')
+            if (!entry && info.seriesNoText) flags.push('連載名の表に無い＝題はファイル名のまま・誌面の見出しで正式名を確かめて data/series-names.json に足す')
+            if (!prev && !entry) flags.push('新しい連載・単発＝カテゴリは「その他」で仮置き')
+            else if (!inherited && !entry) flags.push('前回のカテゴリが空＝「その他」で仮置き')
+            const infos = [] // 直さなくてよい参考（⚠️ではない）
+            if (entry && title !== info.title) infos.push(`題は連載名の表から（ファイル名は「${info.title}」）`)
+            if (entry && !prev) infos.push(`カテゴリは連載名の表から（「${category}」）`)
             if (earlier.has(key)) flags.push(`前にも出した行（${earlier.get(key)}）＝貼り済みなら二重に貼らない（シートの公開CSVの反映は数分遅れる）`)
             if (!m.issueNo) flags.push('号が読めない')
-            notes.push({ row, flags })
+            notes.push({ row, flags, infos })
         }
     }
 
@@ -205,10 +212,11 @@ async function main() {
     fs.writeFileSync(tsvPath, tsv, 'utf8')
 
     console.log(`  ➕ スプレッドシートに無いPDF ${missing.length}本 → 貼る行 ${out.length}行`)
-    for (const { row, flags } of notes) {
+    for (const { row, flags, infos } of notes) {
         console.log(
             `    ${row.id}  ${row.title}｜${row.author || '—'}｜${row.author_kana || '（空）'}｜${row.category}` +
-                (flags.length ? `  ⚠️ ${flags.join('・')}` : ''),
+                (flags.length ? `  ⚠️ ${flags.join('・')}` : '') +
+                (infos.length ? `  ℹ️ ${infos.join('・')}` : ''),
         )
     }
     console.log('--------------------------------------------------')
